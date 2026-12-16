@@ -3,6 +3,10 @@ import { createClient } from "@supabase/supabase-js";
 import type { Database } from "@/types/database.types";
 import type { PublishedMediaItem } from "@/app/gallery/gallery-view";
 import type { ApprovedWish } from "@/components/sections/wishes-preview-wall";
+import {
+  getPaginatedDrivePhotos,
+  type PaginatedDrivePhotosResult,
+} from "@/lib/google-drive";
 
 function getPublicSupabase() {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -62,3 +66,31 @@ export const getCachedPublicWishes = unstable_cache(
   ["public-wishes-cache"],
   { revalidate: 30, tags: ["public-wishes"] }
 );
+
+/**
+ * Fetches the initial paginated slice of wedding photographs from Google Drive.
+ * Gracefully degrades with an error payload if Google Drive is temporarily unreachable
+ * so the gallery page shell and Wedding Films remain available.
+ */
+export async function getInitialDriveGalleryPage(
+  page = 1,
+  limit = 24
+): Promise<PaginatedDrivePhotosResult> {
+  try {
+    return await getPaginatedDrivePhotos(page, limit);
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Unable to load Google Drive photographs.";
+    console.warn("getInitialDriveGalleryPage failed:", message);
+    return {
+      photos: [],
+      totalCount: 0,
+      page: 1,
+      limit,
+      totalPages: 1,
+      hasMore: false,
+      configured: true,
+      error: message,
+    };
+  }
+}

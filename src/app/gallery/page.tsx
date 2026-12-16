@@ -1,9 +1,10 @@
 import React, { Suspense } from "react";
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import { Navbar } from "@/components/navigation";
 import { EditorialFooter } from "@/components/sections";
 import { GalleryView } from "./gallery-view";
-import { getCachedPublishedMedia } from "@/lib/server-data";
+import { getCachedPublishedMedia, getInitialDriveGalleryPage } from "@/lib/server-data";
 import { Skeleton } from "@/components/ui/skeleton";
 import { SectionHeaderFiligree } from "@/components/ui/decorative-surfaces";
 import { Container } from "@/components/ui/container";
@@ -23,8 +24,12 @@ export const metadata: Metadata = {
 };
 
 async function GalleryMediaContainer() {
-  const publishedMedia = await getCachedPublishedMedia();
-  return <GalleryView initialMedia={publishedMedia} />;
+  await connection();
+  const [publishedMedia, initialDrivePage] = await Promise.all([
+    getCachedPublishedMedia(),
+    getInitialDriveGalleryPage(1, 24),
+  ]);
+  return <GalleryView initialMedia={publishedMedia} initialDrivePage={initialDrivePage} />;
 }
 
 function GallerySkeletonFallback() {

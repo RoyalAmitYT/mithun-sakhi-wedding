@@ -5,6 +5,8 @@ import Image from "next/image";
 import Link from "next/link";
 import { motion, AnimatePresence, useReducedMotion } from "motion/react";
 import { extractYouTubeVideoId, type MediaCategory } from "@/actions/media";
+import type { PaginatedDrivePhotosResult } from "@/lib/drive-types";
+import { DriveGallerySection } from "@/components/gallery/drive-gallery-section";
 
 export type PublishedMediaItem = {
   id: string;
@@ -26,6 +28,7 @@ export type PublishedMediaItem = {
 
 interface GalleryViewProps {
   initialMedia?: PublishedMediaItem[];
+  initialDrivePage?: PaginatedDrivePhotosResult;
 }
 
 type GalleryTab = "photos" | "films";
@@ -316,7 +319,7 @@ function MasonryPhotoCard({ photo, globalIdx, onSelect }: MasonryPhotoCardProps)
   );
 }
 
-export function GalleryView({ initialMedia = [] }: GalleryViewProps) {
+export function GalleryView({ initialMedia = [], initialDrivePage }: GalleryViewProps) {
   const [activeTab, setActiveTab] = useState<GalleryTab>("photos");
   const [selectedCategory, setSelectedCategory] = useState<string>("all");
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -325,6 +328,10 @@ export function GalleryView({ initialMedia = [] }: GalleryViewProps) {
 
   const containerRef = useRef<HTMLDivElement>(null);
   const shouldReduceMotion = useReducedMotion();
+  const isDriveGalleryActive = Boolean(
+    initialDrivePage?.configured &&
+      (initialDrivePage.totalCount > 0 || initialDrivePage.error)
+  );
 
   // Segregate photos and films from hydrated published database items
   const allPhotos = useMemo(
@@ -528,7 +535,8 @@ export function GalleryView({ initialMedia = [] }: GalleryViewProps) {
         </div>
       </div>
 
-      {/* 2. CATEGORY FILTER CHIPS (Centered responsive wrapping layout) */}
+      {/* 2. CATEGORY FILTER CHIPS (Shown for Wedding Films & Supabase fallback; hidden in flat Google Drive Photographs mode) */}
+      {!(activeTab === "photos" && isDriveGalleryActive) && (
       <div className="w-full flex justify-center mb-8 sm:mb-10 px-2 sm:px-4">
         <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-2 lg:gap-2.5 w-full max-w-6xl">
           {CATEGORIES.map((cat) => {
@@ -567,7 +575,10 @@ export function GalleryView({ initialMedia = [] }: GalleryViewProps) {
         </div>
       </div>
 
+      )}
+
       {/* 3. MAIN GALLERY CONTENT (Animated tab transitions) */}
+
       <AnimatePresence mode="wait">
         {activeTab === "photos" ? (
           <motion.div
@@ -581,7 +592,9 @@ export function GalleryView({ initialMedia = [] }: GalleryViewProps) {
             transition={{ duration: 0.25 }}
             className="space-y-10"
           >
-            {filteredPhotos.length > 0 ? (
+            {isDriveGalleryActive && initialDrivePage ? (
+              <DriveGallerySection initialPageData={initialDrivePage} />
+            ) : filteredPhotos.length > 0 ? (
               <>
                 {/* Pinterest-Style Intelligent Masonry: 2 cols Mobile (360px–767px) / 3 cols Tablet (768px–1023px) / 4 cols Desktop (1024px+) / 5 cols Wide */}
                 <div className="columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-3.5 sm:gap-4 lg:gap-5">
