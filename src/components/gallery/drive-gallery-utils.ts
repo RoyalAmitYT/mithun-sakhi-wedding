@@ -129,7 +129,8 @@ export interface StreamDownloadOptions {
 
 /**
  * Downloads a binary stream from an API route while reporting byte progress,
- * surfacing JSON error payloads cleanly, and verifying non-truncated completion.
+ * surfacing JSON error payloads cleanly, minimizing transient mobile heap duplication,
+ * and verifying non-truncated completion.
  */
 export async function streamBinaryDownload({
   url,
@@ -185,18 +186,30 @@ export async function streamBinaryDownload({
   }
 
   if (expectedBytes > 0 && loadedBytes !== expectedBytes) {
+    chunks.length = 0;
     throw new Error(
       `Download was interrupted (${formatBytes(loadedBytes)} of ${formatBytes(expectedBytes)} received). Please retry.`
     );
   }
 
   const contentType = response.headers.get("content-type") || "application/octet-stream";
-  const blobParts: BlobPart[] = chunks.map((chunk) => {
-    const copy = new Uint8Array(chunk.byteLength);
-    copy.set(chunk);
-    return copy;
-  });
+  const blobParts: BlobPart[] = [];
+  while (chunks.length > 0) {
+    const chunk = chunks.shift()!;
+    // Reuse underlying ArrayBuffer cleanly without duplicating full ZIP payload in mobile RAM
+    if (
+      chunk.buffer instanceof ArrayBuffer &&
+      chunk.byteOffset === 0 &&
+      chunk.byteLength === chunk.buffer.byteLength
+    ) {
+      blobParts.push(chunk.buffer);
+    } else {
+      blobParts.push(chunk.slice().buffer);
+    }
+  }
+
   const blob = new Blob(blobParts, { type: contentType });
+  blobParts.length = 0;
   const objectUrl = URL.createObjectURL(blob);
 
   try {

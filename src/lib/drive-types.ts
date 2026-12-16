@@ -23,4 +23,5 @@ export interface PaginatedDrivePhotosResult {
 
 export const DRIVE_GALLERY_PAGE_SIZE = 24;
 export const MAX_ZIP_FILES = 15;
-export const MAX_ZIP_TOTAL_BYTES = 260 * 1024 * 1024; // 260 MB per batch
+// 140 MB per batch balances ~15 average (~9 MB) originals with mobile Blob memory & Vercel Hobby streaming limits
+export const MAX_ZIP_TOTAL_BYTES = 140 * 1024 * 1024;

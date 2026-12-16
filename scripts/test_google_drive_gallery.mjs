@@ -16,12 +16,14 @@ import {
   createZipStoreStream,
   deduplicateZipEntryNames,
   estimateZipStoreByteLength,
+  MAX_ZIP_TOTAL_BYTES,
   sanitizeZipEntryName,
 } from "../src/lib/zip-stream.ts";
 import {
   createDriveOAuthStateChallenge,
   getDriveAccessToken,
   listAllDrivePhotos,
+  openDriveOriginalStream,
   resetDriveAuthStateForTests,
   resolveOrientedDimensions,
   verifyDriveOAuthStateChallenge,
@@ -325,6 +327,100 @@ async function runUnitTests() {
         !sanitizedError.includes("1//rotated-refresh-token-two"),
       "Sanitizes OAuth client_secret and refresh_token from error messages"
     );
+
+    // 1.9 ZIP stream cancellation cleanly cancels active upstream reader & skips remaining entries
+    let entry1Cancelled = false;
+    let entry2Opened = false;
+    const cancelTestStream = createZipStoreStream([
+      {
+        name: "one.jpg",
+        expectedSize: 1000,
+        openStream: async () =>
+          new ReadableStream({
+            start(c) {
+              c.enqueue(new Uint8Array(64));
+            },
+            cancel() {
+              entry1Cancelled = true;
+            },
+          }),
+      },
+      {
+        name: "two.jpg",
+        expectedSize: 1000,
+        openStream: async () => {
+          entry2Opened = true;
+          return new ReadableStream({
+            start(c) {
+              c.close();
+            },
+          });
+        },
+      },
+    ]);
+    const zReader = cancelTestStream.getReader();
+    await zReader.read();
+    await zReader.cancel("client disconnected");
+    check(
+      entry1Cancelled && !entry2Opened,
+      "ZIP stream cancel() cancels upstream reader and prevents subsequent Drive opens"
+    );
+
+    // 1.10 Retry-After > 5s on 429 skips wasteful retry & maps rateLimitExceeded to HTTP 429
+    resetDriveAuthStateForTests();
+    let mediaCalls = 0;
+    globalThis.fetch = async (url) => {
+      const urlStr = String(url);
+      if (urlStr === "https://oauth2.googleapis.com/token") {
+        return new Response(
+          JSON.stringify({ access_token: "ya29.hardening-token", expires_in: 3600 }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      if (urlStr.includes("alt=media")) {
+        mediaCalls++;
+        return new Response(
+          JSON.stringify({ error: { errors: [{ reason: "userRateLimitExceeded" }] } }),
+          { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "30" } }
+        );
+      }
+      if (urlStr.startsWith("https://www.googleapis.com/drive/v3/files/validFileId123")) {
+        return new Response(
+          JSON.stringify({
+            id: "validFileId123",
+            name: "photo.jpg",
+            mimeType: "image/jpeg",
+            size: "1024",
+            trashed: false,
+            parents: [oauthCfg.folderId],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({ files: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    let rateLimitStatus = 0;
+    let rateLimitCode = "";
+    try {
+      await openDriveOriginalStream("validFileId123");
+    } catch (err) {
+      rateLimitStatus = err?.status || 0;
+      rateLimitCode = err?.code || "";
+    }
+    check(
+      mediaCalls === 1 && rateLimitStatus === 429 && rateLimitCode === "DRIVE_RATE_LIMIT_EXCEEDED",
+      "Skips retries when Retry-After > 5s and surfaces userRateLimitExceeded as HTTP 429",
+      `calls=${mediaCalls} status=${rateLimitStatus} code=${rateLimitCode}`
+    );
+
+    check(
+      MAX_ZIP_TOTAL_BYTES === 140 * 1024 * 1024,
+      "MAX_ZIP_TOTAL_BYTES is hardened to 140 MB for mobile & Vercel Hobby reliability"
+    );
   } finally {
     resetDriveAuthStateForTests();
     globalThis.fetch = originalFetch;
@@ -584,7 +680,7 @@ async function runLiveIntegrationTests(baseUrl, env) {
 
   // 2.8 Rate limiting check on ZIP endpoint (limit=8/min; we already did 1 successful ZIP -> 8 more triggers 429)
   let hit429 = false;
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 18; i++) {
     const rlRes = await fetch(`${baseUrl}/api/drive/download-zip`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

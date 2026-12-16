@@ -6,7 +6,7 @@ import { checkRateLimit } from "@/lib/rate-limit";
 export const instant = false;
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   { params }: { params: Promise<{ fileId: string }> }
 ) {
   const { fileId } = await params;
@@ -31,18 +31,35 @@ export async function GET(
   }
 
   try {
-    const { photo, stream, contentType } = await openDriveOriginalStream(fileId);
+    const { photo, stream, contentType } = await openDriveOriginalStream(fileId, {
+      signal: request.signal,
+    });
 
-    // Wrap stream to guard against silent upstream truncation
+    // Wrap stream to guard against silent upstream truncation and propagate client disconnects
     const expectedSize = photo.sizeBytes;
     let transferredBytes = 0;
 
     const verifiedStream = new ReadableStream<Uint8Array>({
       async start(controller) {
         const reader = stream.getReader();
+        let aborted = Boolean(request.signal?.aborted);
+        const onAbort = () => {
+          aborted = true;
+          void reader.cancel().catch(() => {});
+        };
+        request.signal?.addEventListener("abort", onAbort, { once: true });
+
         try {
           while (true) {
+            if (aborted) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
             const { done, value } = await reader.read();
+            if (aborted) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
             if (done) break;
             if (value && value.length > 0) {
               transferredBytes += value.length;
@@ -60,7 +77,11 @@ export async function GET(
           controller.close();
         } catch (err) {
           await reader.cancel().catch(() => {});
-          controller.error(err instanceof Error ? err : new Error("Download stream interrupted."));
+          if (!aborted) {
+            controller.error(err instanceof Error ? err : new Error("Download stream interrupted."));
+          }
+        } finally {
+          request.signal?.removeEventListener("abort", onAbort);
         }
       },
       async cancel() {

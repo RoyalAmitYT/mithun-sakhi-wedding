@@ -356,10 +356,13 @@ async function fetchWithRetry(
         return response;
       }
 
-      await response.body?.cancel().catch(() => {});
-
       const retryAfterHeader = response.headers.get("retry-after");
       const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+      if (response.status === 429 && !Number.isNaN(retryAfterSec) && retryAfterSec > 5) {
+        return response;
+      }
+
+      await response.body?.cancel().catch(() => {});
       const backoffMs =
         !Number.isNaN(retryAfterSec) && retryAfterSec > 0 && retryAfterSec <= 5
           ? retryAfterSec * 1000
@@ -368,6 +371,9 @@ async function fetchWithRetry(
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
       attempt++;
     } catch (err) {
+      if (init.signal?.aborted) {
+        throw new DriveApiError("Google Drive request was aborted.", 499, "DRIVE_REQUEST_ABORTED");
+      }
       lastError = err;
       if (attempt === maxRetries) {
         const message = err instanceof Error ? err.message : "Network failure";
@@ -1028,7 +1034,10 @@ export async function fetchDriveThumbnail(
 /**
  * Opens an unmodified binary stream for an original JPG file via Drive API v3 alt=media.
  */
-export async function openDriveOriginalStream(fileId: string): Promise<{
+export async function openDriveOriginalStream(
+  fileId: string,
+  options?: { signal?: AbortSignal }
+): Promise<{
   photo: DrivePhotoItem;
   stream: ReadableStream<Uint8Array>;
   contentType: string;
@@ -1046,7 +1055,7 @@ export async function openDriveOriginalStream(fileId: string): Promise<{
 
   const res = await fetchDriveWithAuth(
     `${DRIVE_API_BASE}/${encodeURIComponent(photo.id)}?${params.toString()}`,
-    { method: "GET" },
+    { method: "GET", signal: options?.signal },
     config
   );
 
@@ -1064,6 +1073,14 @@ export async function openDriveOriginalStream(fileId: string): Promise<{
         "Google Drive temporary download limit reached for this photo. Please try again shortly.",
         429,
         "DOWNLOAD_QUOTA_EXCEEDED"
+      );
+    }
+
+    if (reason.includes("rateLimitExceeded") || reason.includes("userRateLimitExceeded")) {
+      throw new DriveApiError(
+        "Google Drive API rate limit reached briefly. Please try again in a moment.",
+        429,
+        "DRIVE_RATE_LIMIT_EXCEEDED"
       );
     }
 

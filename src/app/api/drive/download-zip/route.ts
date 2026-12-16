@@ -69,6 +69,9 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  let firstOpened: Awaited<ReturnType<typeof openDriveOriginalStream>> | null = null;
+  let firstOpenedConsumed = false;
+
   try {
     const rawIds = await parseRequestedFileIds(request);
 
@@ -126,25 +129,40 @@ export async function POST(request: NextRequest) {
     }
 
     // Pre-open the first stream before committing 200 OK so immediate Drive errors surface as clean JSON
-    const firstOpened = await openDriveOriginalStream(verifiedPhotos[0].id);
+    firstOpened = await openDriveOriginalStream(verifiedPhotos[0].id, {
+      signal: request.signal,
+    });
 
+    const openedFirst = firstOpened;
     const zipEntries = verifiedPhotos.map((photo, index) => ({
       name: photo.name,
       expectedSize: photo.sizeBytes,
       openStream: async () => {
         if (index === 0) {
-          return firstOpened.stream;
+          firstOpenedConsumed = true;
+          return openedFirst.stream;
         }
-        const opened = await openDriveOriginalStream(photo.id);
+        const opened = await openDriveOriginalStream(photo.id, {
+          signal: request.signal,
+        });
         return opened.stream;
       },
+      onCancel:
+        index === 0
+          ? async () => {
+              if (!firstOpenedConsumed) {
+                firstOpenedConsumed = true;
+                await openedFirst.stream.cancel().catch(() => {});
+              }
+            }
+          : undefined,
     }));
 
     const estimatedZipBytes = estimateZipStoreByteLength(
       verifiedPhotos.map((p) => ({ name: p.name, sizeBytes: p.sizeBytes }))
     );
 
-    const zipStream = createZipStoreStream(zipEntries);
+    const zipStream = createZipStoreStream(zipEntries, { signal: request.signal });
     const archiveName = `Mithun-Sakhi-Wedding-Photos-${verifiedPhotos.length}.zip`;
 
     const headers = new Headers();
@@ -158,6 +176,9 @@ export async function POST(request: NextRequest) {
 
     return new NextResponse(zipStream, { status: 200, headers });
   } catch (err) {
+    if (firstOpened && !firstOpenedConsumed) {
+      await firstOpened.stream.cancel().catch(() => {});
+    }
     if (err instanceof DriveApiError) {
       return driveErrorResponse(err, "Unable to assemble ZIP download.");
     }

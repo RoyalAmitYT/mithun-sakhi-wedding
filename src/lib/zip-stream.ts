@@ -3,19 +3,24 @@
  *
  * Designed specifically for original wedding JPGs:
  * - Preserves every original JPG bitstream untouched (zero recompression).
- * - Streams chunks directly without buffering the entire ZIP archive in memory.
+ * - Streams chunks directly with backpressure without buffering the entire ZIP archive in memory.
  * - Uses PKZIP Data Descriptors (flag bit 3 = 0x0008) + UTF-8 filenames (bit 11 = 0x0800).
- * - Aborts cleanly on upstream stream errors or byte-count mismatches so incomplete
- *   ZIP archives are never silently sealed.
+ * - Aborts cleanly on client disconnect, upstream errors, or byte-count mismatches so incomplete
+ *   ZIP archives are never silently sealed and upstream Drive fetches are canceled promptly.
  */
 
 export const MAX_ZIP_FILES = 15;
-export const MAX_ZIP_TOTAL_BYTES = 260 * 1024 * 1024; // 260 MB per batch for Vercel Hobby safety
+export const MAX_ZIP_TOTAL_BYTES = 140 * 1024 * 1024; // 140 MB per batch for mobile memory & Vercel Hobby safety
 
 export interface ZipStoreEntryInput {
   name: string;
   expectedSize?: number;
   openStream: () => Promise<ReadableStream<Uint8Array>>;
+  onCancel?: () => Promise<void> | void;
+}
+
+export interface CreateZipStoreOptions {
+  signal?: AbortSignal;
 }
 
 interface CompletedZipEntry {
@@ -183,87 +188,183 @@ export function estimateZipStoreByteLength(
 }
 
 export function createZipStoreStream(
-  entries: ZipStoreEntryInput[]
+  entries: ZipStoreEntryInput[],
+  options?: CreateZipStoreOptions
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const uniqueNames = deduplicateZipEntryNames(entries.map((e) => e.name));
   const { dosTime, dosDate } = getDosDateTime();
 
-  return new ReadableStream<Uint8Array>({
-    async start(controller) {
-      let offset = 0;
-      const completed: CompletedZipEntry[] = [];
+  let cancelled = Boolean(options?.signal?.aborted);
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  let pullResolver: (() => void) | null = null;
+  const openedIndices = new Set<number>();
 
-      const emit = (chunk: Uint8Array) => {
-        controller.enqueue(chunk);
-        offset += chunk.length;
-      };
+  const wakePull = () => {
+    if (pullResolver) {
+      const resolve = pullResolver;
+      pullResolver = null;
+      resolve();
+    }
+  };
 
-      try {
-        for (let i = 0; i < entries.length; i++) {
-          const entry = entries[i];
-          const nameBytes = encoder.encode(uniqueNames[i]);
+  const cleanupStreams = async () => {
+    cancelled = true;
+    wakePull();
+    const reader = activeReader;
+    activeReader = null;
+    if (reader) {
+      await reader.cancel().catch(() => {});
+    }
+    for (let j = 0; j < entries.length; j++) {
+      if (!openedIndices.has(j) && entries[j]?.onCancel) {
+        await Promise.resolve(entries[j].onCancel?.()).catch(() => {});
+      }
+    }
+  };
 
-          // Open upstream stream BEFORE emitting local header so immediate fetch failures abort cleanly
-          const upstream = await entry.openStream();
-          const reader = upstream.getReader();
+  return new ReadableStream<Uint8Array>(
+    {
+      async start(controller) {
+        let offset = 0;
+        const completed: CompletedZipEntry[] = [];
 
-          const localHeaderOffset = offset;
-          emit(buildLocalFileHeader(nameBytes, dosTime, dosDate));
+        const onSignalAbort = () => {
+          void cleanupStreams().then(() => {
+            try {
+              controller.error(new Error("ZIP download cancelled by client."));
+            } catch {
+              // Stream already closed or errored
+            }
+          });
+        };
 
-          let crc = 0;
-          let entrySize = 0;
+        options?.signal?.addEventListener("abort", onSignalAbort, { once: true });
 
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value && value.length > 0) {
-                crc = crc32Update(crc, value);
-                entrySize += value.length;
-                emit(value);
+        const emit = (chunk: Uint8Array) => {
+          if (cancelled) return;
+          controller.enqueue(chunk);
+          offset += chunk.length;
+        };
+
+        const waitForBackpressure = async () => {
+          if (cancelled) return;
+          if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+            await new Promise<void>((resolve) => {
+              pullResolver = resolve;
+            });
+          }
+        };
+
+        try {
+          for (let i = 0; i < entries.length; i++) {
+            if (cancelled || options?.signal?.aborted) {
+              await cleanupStreams();
+              return;
+            }
+
+            const entry = entries[i];
+            const nameBytes = encoder.encode(uniqueNames[i]);
+
+            // Open upstream stream BEFORE emitting local header so immediate fetch failures abort cleanly
+            openedIndices.add(i);
+            const upstream = await entry.openStream();
+            if (cancelled || options?.signal?.aborted) {
+              await upstream.cancel().catch(() => {});
+              await cleanupStreams();
+              return;
+            }
+
+            const reader = upstream.getReader();
+            activeReader = reader;
+
+            const localHeaderOffset = offset;
+            emit(buildLocalFileHeader(nameBytes, dosTime, dosDate));
+
+            let crc = 0;
+            let entrySize = 0;
+
+            try {
+              while (true) {
+                if (cancelled || options?.signal?.aborted) {
+                  await cleanupStreams();
+                  return;
+                }
+                const { done, value } = await reader.read();
+                if (cancelled || options?.signal?.aborted) {
+                  await cleanupStreams();
+                  return;
+                }
+                if (done) break;
+                if (value && value.length > 0) {
+                  crc = crc32Update(crc, value);
+                  entrySize += value.length;
+                  emit(value);
+                  await waitForBackpressure();
+                }
+              }
+            } catch (streamErr) {
+              await reader.cancel().catch(() => {});
+              throw streamErr;
+            } finally {
+              if (activeReader === reader) {
+                activeReader = null;
               }
             }
-          } catch (streamErr) {
-            await reader.cancel().catch(() => {});
-            throw streamErr;
+
+            if (
+              typeof entry.expectedSize === "number" &&
+              entry.expectedSize > 0 &&
+              entrySize !== entry.expectedSize
+            ) {
+              throw new Error(
+                `Incomplete transfer for "${uniqueNames[i]}": expected ${entry.expectedSize} bytes, received ${entrySize} bytes.`
+              );
+            }
+
+            emit(buildDataDescriptor(crc, entrySize));
+
+            completed.push({
+              nameBytes,
+              crc32: crc,
+              size: entrySize,
+              localHeaderOffset,
+              dosTime,
+              dosDate,
+            });
           }
 
-          if (
-            typeof entry.expectedSize === "number" &&
-            entry.expectedSize > 0 &&
-            entrySize !== entry.expectedSize
-          ) {
-            throw new Error(
-              `Incomplete transfer for "${uniqueNames[i]}": expected ${entry.expectedSize} bytes, received ${entrySize} bytes.`
-            );
+          if (cancelled || options?.signal?.aborted) {
+            await cleanupStreams();
+            return;
           }
 
-          emit(buildDataDescriptor(crc, entrySize));
+          const centralDirOffset = offset;
+          let centralDirSize = 0;
+          for (const item of completed) {
+            const cdh = buildCentralDirectoryHeader(item);
+            emit(cdh);
+            centralDirSize += cdh.length;
+          }
 
-          completed.push({
-            nameBytes,
-            crc32: crc,
-            size: entrySize,
-            localHeaderOffset,
-            dosTime,
-            dosDate,
-          });
+          emit(buildEndOfCentralDirectory(completed.length, centralDirSize, centralDirOffset));
+          controller.close();
+        } catch (err) {
+          await cleanupStreams();
+          if (!options?.signal?.aborted) {
+            controller.error(err instanceof Error ? err : new Error(String(err)));
+          }
+        } finally {
+          options?.signal?.removeEventListener("abort", onSignalAbort);
         }
-
-        const centralDirOffset = offset;
-        let centralDirSize = 0;
-        for (const item of completed) {
-          const cdh = buildCentralDirectoryHeader(item);
-          emit(cdh);
-          centralDirSize += cdh.length;
-        }
-
-        emit(buildEndOfCentralDirectory(completed.length, centralDirSize, centralDirOffset));
-        controller.close();
-      } catch (err) {
-        controller.error(err instanceof Error ? err : new Error(String(err)));
-      }
+      },
+      pull() {
+        wakePull();
+      },
+      async cancel() {
+        await cleanupStreams();
+      },
     },
-  });
+    new ByteLengthQueuingStrategy({ highWaterMark: 512 * 1024 })
+  );
 }
